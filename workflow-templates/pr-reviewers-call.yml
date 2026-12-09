@@ -12,64 +12,125 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Caller workflow that forwards PR review requests to the centralized
-# Drasi agentic reviewers in drasi-project/.github. Each job is gated by
-# the same label conditions used by the original reviewers and forwards
-# the PR URL to the reusable workflow.
+# Calls the shared Drasi agentic PR reviewers hosted in drasi-project/.github.
+# Add a `review:<name>` label to a PR to run one reviewer, or `review:all` to
+# run all six in sequence. The reviewers run with this repository's secrets and
+# variables and post an inline review on the PR.
 #
-# Required org-level secrets: COPILOT_GITHUB_TOKEN, ISSUE_UPDATE_TOKEN
+# Requirements:
+#   - DRASI_REVIEWER_APP_ID variable and DRASI_REVIEWER_APP_PRIVATE_KEY secret
+#     (repo or org level), with the Drasi reviewer GitHub App installed on this repo.
+#   - Labels: review:correctness, review:security, review:design, review:testing,
+#     review:docs, review:prior-art, review:all.
+#
+# pull_request_target is used so fork PRs can be reviewed; it is safe here because
+# the reviewers never check out or run code from the PR.
 
-name: Trigger PR Reviewers
+name: Drasi PR Reviewers
 
 on:
-  pull_request:
+  pull_request_target:
     types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr_url:
+        description: "Full URL of the PR to review"
+        required: true
+        type: string
+      reviewer:
+        description: "Reviewer to run"
+        required: true
+        default: all
+        type: choice
+        options: [all, correctness, security, design, testing, docs, prior-art]
 
 permissions:
-  contents: read
   actions: read
+  contents: read
+  copilot-requests: write
   issues: write
   pull-requests: write
 
 jobs:
+  resolve:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.label.name, 'review:')
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      pr_url: ${{ steps.resolve.outputs.pr_url }}
+      reviewer: ${{ steps.resolve.outputs.reviewer }}
+    steps:
+      - name: Resolve PR URL and reviewer
+        id: resolve
+        env:
+          INPUT_PR_URL: ${{ inputs.pr_url }}
+          INPUT_REVIEWER: ${{ inputs.reviewer }}
+          EVENT_PR_URL: ${{ github.event.pull_request.html_url }}
+          LABEL: ${{ github.event.label.name }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_PR_URL:-}" ]; then
+            echo "pr_url=$INPUT_PR_URL" >> "$GITHUB_OUTPUT"
+            echo "reviewer=${INPUT_REVIEWER:-all}" >> "$GITHUB_OUTPUT"
+          else
+            echo "pr_url=$EVENT_PR_URL" >> "$GITHUB_OUTPUT"
+            echo "reviewer=${LABEL#review:}" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Reviewers run one after another. `!cancelled()` keeps the chain going when a
+  # reviewer fails or is skipped, but stops it when the run is cancelled.
+  # Each call passes a distinct `aw_context`: reviewers in the same run otherwise
+  # compute the same gh-aw artifact name and fail with 409 Conflict.
   correctness:
-    if: github.event.label.name == 'review:correctness' || github.event.label.name == 'review:all'
+    needs: resolve
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.resolve.outputs.reviewer == 'all' || needs.resolve.outputs.reviewer == 'correctness') }}
     uses: drasi-project/.github/.github/workflows/pr-correctness-reviewer.lock.yml@main
-    with:
-      pr_url: ${{ github.event.pull_request.html_url }}
     secrets: inherit
+    with:
+      pr_url: ${{ needs.resolve.outputs.pr_url }}
+      aw_context: pr-reviewers/correctness
 
   security:
-    if: github.event.label.name == 'review:security' || github.event.label.name == 'review:all'
+    needs: [resolve, correctness]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.resolve.outputs.reviewer == 'all' || needs.resolve.outputs.reviewer == 'security') }}
     uses: drasi-project/.github/.github/workflows/pr-security-reviewer.lock.yml@main
-    with:
-      pr_url: ${{ github.event.pull_request.html_url }}
     secrets: inherit
+    with:
+      pr_url: ${{ needs.resolve.outputs.pr_url }}
+      aw_context: pr-reviewers/security
 
   design:
-    if: github.event.label.name == 'review:design' || github.event.label.name == 'review:all'
+    needs: [resolve, security]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.resolve.outputs.reviewer == 'all' || needs.resolve.outputs.reviewer == 'design') }}
     uses: drasi-project/.github/.github/workflows/pr-design-reviewer.lock.yml@main
-    with:
-      pr_url: ${{ github.event.pull_request.html_url }}
     secrets: inherit
-
-  docs:
-    if: github.event.label.name == 'review:docs' || github.event.label.name == 'review:all'
-    uses: drasi-project/.github/.github/workflows/pr-docs-reviewer.lock.yml@main
     with:
-      pr_url: ${{ github.event.pull_request.html_url }}
-    secrets: inherit
+      pr_url: ${{ needs.resolve.outputs.pr_url }}
+      aw_context: pr-reviewers/design
 
   testing:
-    if: github.event.label.name == 'review:testing' || github.event.label.name == 'review:all'
+    needs: [resolve, design]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.resolve.outputs.reviewer == 'all' || needs.resolve.outputs.reviewer == 'testing') }}
     uses: drasi-project/.github/.github/workflows/pr-testing-reviewer.lock.yml@main
-    with:
-      pr_url: ${{ github.event.pull_request.html_url }}
     secrets: inherit
+    with:
+      pr_url: ${{ needs.resolve.outputs.pr_url }}
+      aw_context: pr-reviewers/testing
+
+  docs:
+    needs: [resolve, testing]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.resolve.outputs.reviewer == 'all' || needs.resolve.outputs.reviewer == 'docs') }}
+    uses: drasi-project/.github/.github/workflows/pr-docs-reviewer.lock.yml@main
+    secrets: inherit
+    with:
+      pr_url: ${{ needs.resolve.outputs.pr_url }}
+      aw_context: pr-reviewers/docs
 
   prior-art:
-    if: github.event.label.name == 'review:prior-art' || github.event.label.name == 'review:all'
+    needs: [resolve, docs]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' && (needs.resolve.outputs.reviewer == 'all' || needs.resolve.outputs.reviewer == 'prior-art') }}
     uses: drasi-project/.github/.github/workflows/pr-prior-art-reviewer.lock.yml@main
-    with:
-      pr_url: ${{ github.event.pull_request.html_url }}
     secrets: inherit
+    with:
+      pr_url: ${{ needs.resolve.outputs.pr_url }}
+      aw_context: pr-reviewers/prior-art
