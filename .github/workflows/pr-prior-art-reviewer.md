@@ -31,6 +31,8 @@ safe-outputs:
   github-app:
     client-id: ${{ vars.DRASI_REVIEWER_APP_ID }}
     private-key: ${{ secrets.DRASI_REVIEWER_APP_PRIVATE_KEY }}
+    # Explicit owner: with inlined-imports, gh-aw cannot derive it from the activation job.
+    owner: ${{ github.repository_owner }}
     repositories: ["*"]
   create-pull-request-review-comment:
     max: 10
